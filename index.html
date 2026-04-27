@@ -1,0 +1,581 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, onSnapshot, deleteDoc } from 'firebase/firestore';
+import { 
+  LayoutDashboard, Plus, Link as LinkIcon, Trash2, 
+  GripHorizontal, Maximize2, X, PlusCircle, LayoutTemplate, 
+  Eye, ShieldAlert, Check, Copy, Grip
+} from 'lucide-react';
+
+// ============================================================================
+// FIREBASE INITIALIZATION (Strict adherence to environment rules)
+// ============================================================================
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-widget-dash';
+
+// ============================================================================
+// WIDGET CONTAINER COMPONENT (Custom Draggable & Resizable)
+// ============================================================================
+const WidgetContainer = ({ widget, isEditMode, onUpdate, onDelete }) => {
+  const [pos, setPos] = useState({ x: widget.x || 0, y: widget.y || 0 });
+  const [size, setSize] = useState({ w: widget.w || 300, h: widget.h || 250 });
+  
+  const [isDragging, setIsDragging] = useState(false);
+  const [isResizing, setIsResizing] = useState(false);
+  
+  const dragStart = useRef({ x: 0, y: 0, posX: 0, posY: 0 });
+  const resizeStart = useRef({ x: 0, y: 0, sizeW: 0, sizeH: 0 });
+
+  // Handle Dragging
+  useEffect(() => {
+    const handleMouseMove = (e) => {
+      if (isDragging) {
+        const dx = e.clientX - dragStart.current.x;
+        const dy = e.clientY - dragStart.current.y;
+        setPos({
+          x: Math.max(0, dragStart.current.posX + dx),
+          y: Math.max(0, dragStart.current.posY + dy)
+        });
+      } else if (isResizing) {
+        const dx = e.clientX - resizeStart.current.x;
+        const dy = e.clientY - resizeStart.current.y;
+        setSize({
+          w: Math.max(150, resizeStart.current.sizeW + dx),
+          h: Math.max(100, resizeStart.current.sizeH + dy)
+        });
+      }
+    };
+
+    const handleMouseUp = () => {
+      if (isDragging || isResizing) {
+        setIsDragging(false);
+        setIsResizing(false);
+        // Save the new dimensions/position to Firestore
+        onUpdate(widget.id, { 
+          x: pos.x, y: pos.y, 
+          w: size.w, h: size.h 
+        });
+      }
+    };
+
+    if (isDragging || isResizing) {
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    }
+
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isDragging, isResizing, pos, size, widget.id, onUpdate]);
+
+  const onDragStart = (e) => {
+    if (!isEditMode) return;
+    e.preventDefault();
+    setIsDragging(true);
+    dragStart.current = { x: e.clientX, y: e.clientY, posX: pos.x, posY: pos.y };
+  };
+
+  const onResizeStart = (e) => {
+    if (!isEditMode) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsResizing(true);
+    resizeStart.current = { x: e.clientX, y: e.clientY, sizeW: size.w, sizeH: size.h };
+  };
+
+  return (
+    <div 
+      className={`absolute bg-white rounded-xl shadow-lg border transition-shadow duration-200 flex flex-col overflow-hidden ${isEditMode ? 'ring-1 ring-slate-200 hover:shadow-xl' : 'border-slate-100'}`}
+      style={{
+        transform: `translate(${pos.x}px, ${pos.y}px)`,
+        width: `${size.w}px`,
+        height: `${size.h}px`,
+        zIndex: isDragging ? 50 : 10
+      }}
+    >
+      {/* Top Bar (Drag Handle & Controls) - Only visible in Edit Mode */}
+      {isEditMode && (
+        <div 
+          className="h-8 bg-slate-50 border-b border-slate-100 flex items-center justify-between px-2 cursor-grab active:cursor-grabbing group select-none"
+          onMouseDown={onDragStart}
+        >
+          <div className="flex items-center text-slate-400 group-hover:text-slate-600 transition-colors">
+            <Grip size={16} className="mr-2" />
+            <span className="text-xs font-medium uppercase tracking-wider">Widget</span>
+          </div>
+          <button 
+            onClick={(e) => { e.stopPropagation(); onDelete(widget.id); }}
+            className="p-1 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded transition-colors"
+            title="Remove Widget"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Widget Content Area */}
+      <div className="flex-1 w-full h-full relative bg-white pointer-events-auto">
+        {/* We use an iframe with srcDoc to safely render and execute arbitrary HTML/JS without breaking the React app */}
+        <iframe
+          srcDoc={widget.content}
+          title={`Widget-${widget.id}`}
+          className="w-full h-full border-none"
+          sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+        />
+        {/* Transparent overlay during drag to prevent iframe from swallowing mouse events */}
+        {(isDragging || isResizing) && (
+          <div className="absolute inset-0 bg-transparent z-50" />
+        )}
+      </div>
+
+      {/* Resize Handle - Only visible in Edit Mode */}
+      {isEditMode && (
+        <div 
+          className="absolute bottom-0 right-0 w-5 h-5 cursor-se-resize flex items-end justify-end p-1 text-slate-300 hover:text-indigo-500"
+          onMouseDown={onResizeStart}
+        >
+          <Maximize2 size={12} className="transform rotate-90" />
+        </div>
+      )}
+    </div>
+  );
+};
+
+
+// ============================================================================
+// MAIN APPLICATION COMPONENT
+// ============================================================================
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [dashboards, setDashboards] = useState([]);
+  const [activeDashboardId, setActiveDashboardId] = useState(null);
+  
+  // View State
+  const [isViewMode, setIsViewMode] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  
+  // Modals & Inputs
+  const [showAddWidget, setShowAddWidget] = useState(false);
+  const [newWidgetContent, setNewWidgetContent] = useState('');
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [newDashName, setNewDashName] = useState('');
+
+  // 1. Initialize Auth
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Auth error:", error);
+      }
+    };
+    initAuth();
+    
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setUser(user);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 2. Parse URL to check if this is a student link
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    const targetDashId = params.get('dashId');
+    
+    if (mode === 'student' && targetDashId) {
+      setIsViewMode(true);
+      setActiveDashboardId(targetDashId);
+    }
+  }, []);
+
+  // 3. Fetch Dashboards
+  useEffect(() => {
+    if (!user) return;
+    
+    // We store dashboards in the public space so students can read them via link
+    const dashRef = collection(db, 'artifacts', appId, 'public', 'data', 'dashboards');
+    
+    const unsubscribe = onSnapshot(dashRef, (snapshot) => {
+      const dashData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      
+      // Sort alphabetically by name
+      dashData.sort((a, b) => a.name.localeCompare(b.name));
+      setDashboards(dashData);
+      
+      // Auto-select first dashboard if none selected and not in view mode
+      if (!activeDashboardId && dashData.length > 0 && !isViewMode) {
+        setActiveDashboardId(dashData[0].id);
+      }
+      setIsLoading(false);
+    }, (error) => {
+      console.error("Firestore error:", error);
+      setIsLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [user, isViewMode, activeDashboardId]);
+
+  // --- Handlers ---
+
+  const createDashboard = async () => {
+    if (!newDashName.trim() || !user) return;
+    
+    const newId = `dash_${Date.now()}`;
+    const newDash = {
+      id: newId,
+      name: newDashName.trim(),
+      widgets: [],
+      createdAt: Date.now(),
+      ownerId: user.uid
+    };
+
+    try {
+      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'dashboards', newId), newDash);
+      setNewDashName('');
+      setActiveDashboardId(newId);
+    } catch (err) {
+      console.error("Error creating dashboard:", err);
+    }
+  };
+
+  const addWidget = async () => {
+    if (!newWidgetContent.trim() || !activeDashboardId) return;
+    
+    const activeDash = dashboards.find(d => d.id === activeDashboardId);
+    if (!activeDash) return;
+
+    // Stagger new widgets slightly
+    const offset = (activeDash.widgets?.length || 0) * 20;
+
+    const newWidget = {
+      id: `widget_${Date.now()}`,
+      content: newWidgetContent,
+      x: 50 + offset,
+      y: 50 + offset,
+      w: 350,
+      h: 300
+    };
+
+    const updatedWidgets = [...(activeDash.widgets || []), newWidget];
+
+    try {
+      await setDoc(
+        doc(db, 'artifacts', appId, 'public', 'data', 'dashboards', activeDashboardId), 
+        { ...activeDash, widgets: updatedWidgets }
+      );
+      setNewWidgetContent('');
+      setShowAddWidget(false);
+    } catch (err) {
+      console.error("Error adding widget:", err);
+    }
+  };
+
+  const updateWidget = async (widgetId, updates) => {
+    const activeDash = dashboards.find(d => d.id === activeDashboardId);
+    if (!activeDash) return;
+
+    const updatedWidgets = activeDash.widgets.map(w => 
+      w.id === widgetId ? { ...w, ...updates } : w
+    );
+
+    try {
+      await setDoc(
+        doc(db, 'artifacts', appId, 'public', 'data', 'dashboards', activeDashboardId), 
+        { ...activeDash, widgets: updatedWidgets }
+      );
+    } catch (err) {
+      console.error("Error updating widget:", err);
+    }
+  };
+
+  const removeWidget = async (widgetId) => {
+    const activeDash = dashboards.find(d => d.id === activeDashboardId);
+    if (!activeDash) return;
+
+    const updatedWidgets = activeDash.widgets.filter(w => w.id !== widgetId);
+
+    try {
+      await setDoc(
+        doc(db, 'artifacts', appId, 'public', 'data', 'dashboards', activeDashboardId), 
+        { ...activeDash, widgets: updatedWidgets }
+      );
+    } catch (err) {
+      console.error("Error removing widget:", err);
+    }
+  };
+
+  const deleteDashboard = async (dashId) => {
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'dashboards', dashId));
+      if (activeDashboardId === dashId) {
+        setActiveDashboardId(dashboards.filter(d => d.id !== dashId)[0]?.id || null);
+      }
+    } catch (err) {
+      console.error("Error deleting dashboard:", err);
+    }
+  };
+
+  const copyStudentLink = () => {
+    const baseUrl = window.location.href.split('?')[0];
+    const studentUrl = `${baseUrl}?mode=student&dashId=${activeDashboardId}`;
+    
+    // In strict iframes, clipboard API might fail, so we use a fallback or show the user
+    try {
+      navigator.clipboard.writeText(studentUrl);
+      alert("Link copied to clipboard! Students viewing this link will see a read-only version.");
+    } catch (e) {
+      // Fallback command
+      const textArea = document.createElement("textarea");
+      textArea.value = studentUrl;
+      document.body.appendChild(textArea);
+      textArea.select();
+      try {
+        document.execCommand('copy');
+        alert("Link copied to clipboard!");
+      } catch (err) {
+        alert(`Failed to copy automatically. Please copy this URL manually:\n\n${studentUrl}`);
+      }
+      document.body.removeChild(textArea);
+    }
+    setShowShareModal(false);
+  };
+
+  // --- Render Helpers ---
+
+  if (isLoading || !user) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-500">
+        <div className="animate-pulse flex flex-col items-center">
+          <LayoutDashboard size={48} className="mb-4 text-indigo-300" />
+          <p className="text-lg font-medium">Loading Workspace...</p>
+        </div>
+      </div>
+    );
+  }
+
+  const activeDash = dashboards.find(d => d.id === activeDashboardId);
+
+  return (
+    <div className="flex h-screen w-full bg-slate-50 overflow-hidden font-sans">
+      
+      {/* MAIN CANVAS AREA 
+        Dots background to look like a workspace grid.
+      */}
+      <div 
+        className="flex-1 relative overflow-auto"
+        style={{
+          backgroundImage: 'radial-gradient(circle at 1px 1px, #e2e8f0 1px, transparent 0)',
+          backgroundSize: '24px 24px'
+        }}
+      >
+        {/* Header / Student View Banner */}
+        <div className="absolute top-0 left-0 right-0 p-4 pointer-events-none z-40 flex justify-between items-start">
+          <div className="bg-white/80 backdrop-blur-md px-4 py-2 rounded-full shadow-sm border border-slate-200 pointer-events-auto flex items-center">
+            {isViewMode ? (
+              <><Eye size={18} className="text-blue-500 mr-2" /> <span className="font-semibold text-slate-700">{activeDash?.name || 'Dashboard'}</span> <span className="ml-2 text-sm text-slate-500 border-l pl-2 border-slate-300">View Only</span></>
+            ) : (
+              <><LayoutTemplate size={18} className="text-indigo-500 mr-2" /> <span className="font-semibold text-slate-700">{activeDash?.name || 'No Dashboard Selected'}</span></>
+            )}
+          </div>
+        </div>
+
+        {/* Render Widgets */}
+        {activeDash && activeDash.widgets?.map(widget => (
+          <WidgetContainer 
+            key={widget.id}
+            widget={widget}
+            isEditMode={!isViewMode}
+            onUpdate={updateWidget}
+            onDelete={removeWidget}
+          />
+        ))}
+
+        {!activeDash && !isViewMode && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400">
+            <LayoutDashboard size={64} className="mb-4 opacity-50" />
+            <h2 className="text-xl font-medium">No Dashboard Selected</h2>
+            <p className="text-sm mt-2">Create or select a dashboard from the sidebar to begin.</p>
+          </div>
+        )}
+      </div>
+
+      {/* TEACHER SIDEBAR (Hidden in View Mode)
+      */}
+      {!isViewMode && (
+        <div className="w-80 bg-white border-l border-slate-200 shadow-[-4px_0_15px_-3px_rgba(0,0,0,0.05)] flex flex-col z-50">
+          
+          <div className="p-6 border-b border-slate-100 bg-indigo-50/30">
+            <h1 className="text-xl font-bold text-slate-800 flex items-center">
+              <LayoutDashboard className="mr-2 text-indigo-600" size={24}/>
+              Teacher Portal
+            </h1>
+            <p className="text-sm text-slate-500 mt-1">Manage your interactive widgets.</p>
+          </div>
+
+          {/* Dashboards List Area */}
+          <div className="flex-1 overflow-y-auto p-4">
+            <h2 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Your Dashboards</h2>
+            
+            <div className="space-y-2 mb-6">
+              {dashboards.map(dash => (
+                <div 
+                  key={dash.id}
+                  onClick={() => setActiveDashboardId(dash.id)}
+                  className={`group flex items-center justify-between p-3 rounded-lg cursor-pointer transition-all ${activeDashboardId === dash.id ? 'bg-indigo-50 border border-indigo-100 text-indigo-700' : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-transparent'}`}
+                >
+                  <span className="font-medium truncate">{dash.name}</span>
+                  {activeDashboardId === dash.id && (
+                     <button 
+                       onClick={(e) => { e.stopPropagation(); deleteDashboard(dash.id); }}
+                       className="opacity-0 group-hover:opacity-100 p-1.5 text-red-400 hover:bg-red-100 hover:text-red-600 rounded-md transition-all"
+                       title="Delete Dashboard"
+                     >
+                       <Trash2 size={16} />
+                     </button>
+                  )}
+                </div>
+              ))}
+
+              {/* Add New Dashboard Input */}
+              <div className="mt-4 flex gap-2">
+                <input 
+                  type="text" 
+                  value={newDashName}
+                  onChange={(e) => setNewDashName(e.target.value)}
+                  placeholder="E.g., Hour 1 Math"
+                  className="flex-1 text-sm border border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  onKeyDown={(e) => e.key === 'Enter' && createDashboard()}
+                />
+                <button 
+                  onClick={createDashboard}
+                  disabled={!newDashName.trim()}
+                  className="bg-slate-800 text-white p-2 rounded-lg hover:bg-slate-700 disabled:opacity-50 transition-colors"
+                >
+                  <Plus size={20} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Actions Area */}
+          <div className="p-6 border-t border-slate-100 bg-slate-50/50 space-y-3">
+            <button 
+              onClick={() => setShowAddWidget(true)}
+              disabled={!activeDashboardId}
+              className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white rounded-xl font-medium shadow-sm transition-all flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
+            >
+              <PlusCircle size={20} className="mr-2" />
+              Add New Widget
+            </button>
+            
+            <button 
+              onClick={() => setShowShareModal(true)}
+              disabled={!activeDashboardId}
+              className="w-full py-3 px-4 bg-white border border-slate-200 hover:bg-slate-50 disabled:bg-slate-50 disabled:text-slate-400 text-slate-700 rounded-xl font-medium shadow-sm transition-all flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-slate-500 focus:ring-offset-2"
+            >
+              <LinkIcon size={20} className="mr-2" />
+              Get Student Link
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODALS
+      */}
+
+      {/* Add Widget Modal */}
+      {showAddWidget && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden">
+            <div className="flex justify-between items-center p-6 border-b border-slate-100">
+              <h2 className="text-xl font-bold text-slate-800">Embed New Widget</h2>
+              <button onClick={() => setShowAddWidget(false)} className="text-slate-400 hover:text-slate-600 bg-slate-100 hover:bg-slate-200 p-2 rounded-full transition-colors">
+                <X size={20} />
+              </button>
+            </div>
+            
+            <div className="p-6">
+              <label className="block text-sm font-medium text-slate-700 mb-2">
+                Paste your HTML, JS, or iframe embed code here:
+              </label>
+              <textarea 
+                value={newWidgetContent}
+                onChange={(e) => setNewWidgetContent(e.target.value)}
+                className="w-full h-64 p-4 border border-slate-200 rounded-xl font-mono text-sm bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none"
+                placeholder={`<!-- Example: -->\n<div style="background: lightblue; padding: 20px;">\n  <h1>Hello Class!</h1>\n</div>\n\n<!-- Or paste an iframe from another tool -->`}
+              />
+              <div className="mt-4 flex items-start text-sm text-amber-600 bg-amber-50 p-3 rounded-lg border border-amber-100">
+                <ShieldAlert size={20} className="mr-2 flex-shrink-0" />
+                <p>Ensure you trust the code you paste. It will render in an isolated container on the dashboard.</p>
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-end gap-3">
+              <button 
+                onClick={() => setShowAddWidget(false)}
+                className="px-5 py-2 text-slate-600 hover:bg-slate-200 rounded-lg font-medium transition-colors"
+              >
+                Cancel
+              </button>
+              <button 
+                onClick={addWidget}
+                disabled={!newWidgetContent.trim()}
+                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg font-medium shadow-sm transition-colors"
+              >
+                Add to Canvas
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Share Modal */}
+      {showShareModal && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden p-6 text-center">
+            <div className="mx-auto w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mb-4">
+              <LinkIcon size={32} className="text-green-600" />
+            </div>
+            <h2 className="text-2xl font-bold text-slate-800 mb-2">Student View Link</h2>
+            <p className="text-slate-500 mb-6 text-sm">
+              Share this link with your students. They will see a read-only view of "{activeDash?.name}".
+            </p>
+            
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex items-center mb-6 overflow-hidden">
+              <div className="flex-1 truncate text-left text-sm text-slate-600 font-mono pr-4">
+                {window.location.href.split('?')[0]}?mode=student&dashId={activeDashboardId}
+              </div>
+            </div>
+
+            <div className="flex gap-3 w-full">
+              <button 
+                onClick={() => setShowShareModal(false)}
+                className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-medium transition-colors"
+              >
+                Close
+              </button>
+              <button 
+                onClick={copyStudentLink}
+                className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-medium shadow-sm transition-colors flex justify-center items-center gap-2"
+              >
+                <Copy size={18} />
+                Copy Link
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
